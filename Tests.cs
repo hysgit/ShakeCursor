@@ -32,11 +32,31 @@ internal static class Tests
         return detector;
     }
 
+    /// <summary>读取动画实际显示的宽度，确认缩放时尖端一直固定在同一个点击点。</summary>
+    private static int Frame(PointerWindow window, Point tip, int now)
+    {
+        window.Track(tip, now);
+        Rect rect;
+        GetWindowRect(window.Handle, out rect);
+        int size = rect.Right - rect.Left;
+        int inset = (int)Math.Round(size * 8.0 / 120);
+        if (!IsWindowVisible(window.Handle) || rect.Left + inset != tip.X || rect.Top + inset != tip.Y)
+            throw new Exception("animation hotspot drift at " + now);
+        return size;
+    }
+
     /// <summary>覆盖不同方向、速度、缩放、停稳和混合 DPI 屏幕。</summary>
     [STAThread]
     private static void Main()
     {
         Program.SetProcessDpiAwarenessContext(new IntPtr(-4));
+        // 校验箭头填充、白边、阴影和透明背景在最终渲染图中都存在。
+        using (var arrow = PointerWindow.DrawArrow(120, false, false))
+        {
+            Check(arrow.GetPixel(18, 42).R < 30 && arrow.GetPixel(9, 42).R > 245 &&
+                arrow.GetPixel(4, 42).A > 0 && arrow.GetPixel(4, 42).A < 128 &&
+                arrow.GetPixel(100, 20).A == 0, "dark arrow, white edge and soft shadow");
+        }
         Check(!Replay(60, 96, 0, 100, 320, 550, 820, 1000).Visible, "one-way");
         Check(!Replay(60, 96, 0, 250, 0).Visible, "single return");
         Check(!Replay(50, 96, 0, 18, -18, 19, -21, 20).Visible, "jitter");
@@ -65,31 +85,45 @@ internal static class Tests
                 // 回放两次折返并停在目标点，走与实际采样相同的处理流程。
                 for (int i = 0; i < 4; i++)
                     window.Track(new Point(tip.X + (1 - i % 2) * 300, tip.Y), i * 80);
-                Rect rect;
-                GetWindowRect(window.Handle, out rect);
-                Check(IsWindowVisible(window.Handle) && rect.Left == tip.X - 5 * dpi / 96 &&
-                    rect.Top == tip.Y - 5 * dpi / 96 && rect.Right - rect.Left == 108 * dpi / 96,
-                    "position and size at " + dpi + " DPI");
+                int start = Frame(window, tip, 240);
+                int early = Frame(window, tip, 300);
+                int middle = Frame(window, tip, 360);
+                int late = Frame(window, tip, 420);
+                int full = Frame(window, tip, 480);
+                Check(start == 28 * dpi / 96 && full == 120 * dpi / 96 &&
+                    start < early && early < middle && middle < late && late < full &&
+                    early - start < middle - early && full - late < late - middle,
+                    "smooth growth at " + dpi + " DPI");
+                Check(Frame(window, tip, 590) == full, "hold before shrinking");
                 Check(WindowFromPoint(new Point(tip.X + 10, tip.Y + 35)) != window.Handle &&
                     GetForegroundWindow() == active, "click-through and no activation");
+                int halfway = Frame(window, tip, 730);
+                Point next = new Point(tip.X + 30, tip.Y);
+                int resumed = Frame(window, next, 746);
+                Check(halfway == middle && resumed > halfway && resumed < late &&
+                    Frame(window, next, 880) == full, "smooth reversal while shrinking");
                 Point corner = new Point(bounds.Right - 1, bounds.Bottom - 1);
-                window.Track(corner, 320);
+                window.Track(corner, 900);
+                Rect rect;
                 GetWindowRect(window.Handle, out rect);
-                Check(rect.Left >= bounds.Right - 108 * dpi / 96 && rect.Right < bounds.Right + 12 &&
-                    rect.Bottom < bounds.Bottom + 12, "bottom right edge");
+                Check(rect.Right == bounds.Right + 8 * dpi / 96 && rect.Bottom == bounds.Bottom + 8 * dpi / 96,
+                    "bottom right edge");
                 // 保持放大状态跨屏移动，不重新触发手势。
-                Point end = corner;
+                Point end = tip;
                 foreach (Screen other in Screen.AllScreens)
                 {
                     if (other.Bounds == bounds) continue;
                     end = new Point(other.Bounds.Left + 320, other.Bounds.Top + 320);
-                    window.Track(end, 400);
-                    GetWindowRect(window.Handle, out rect);
                     GetDpiForMonitor(MonitorFromPoint(end, 2), 0, out dpi, out y);
-                    Check(rect.Left == end.X - 5 * dpi / 96 && rect.Top == end.Y - 5 * dpi / 96 &&
-                        rect.Right - rect.Left == 108 * dpi / 96, "cross-monitor tracking");
                 }
-                window.Track(end, 750);
+                full = Frame(window, end, 960);
+                Check(full == 120 * dpi / 96, "cross-monitor tracking");
+                late = Frame(window, end, 1380);
+                middle = Frame(window, end, 1450);
+                early = Frame(window, end, 1520);
+                Check(full > late && late > middle && middle > early && early > 28 * dpi / 96,
+                    "gradual shrink with stable hotspot");
+                window.Track(end, 1590);
                 Check(!IsWindowVisible(window.Handle), "hide when stationary");
             }
         }

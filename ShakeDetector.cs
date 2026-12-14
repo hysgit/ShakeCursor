@@ -77,10 +77,13 @@ internal sealed class ShakeDetector
         return false;
     }
 
+    /// <summary>到达这个时刻后，放大箭头开始逐渐缩小。</summary>
+    public long IdleAt { get { return lastMotion + IdleMs; } }
+
     /// <summary>定时检查是否已停稳。</summary>
     public bool IsIdle(long now)
     {
-        return now - lastMotion >= IdleMs;
+        return now >= IdleAt;
     }
 
     /// <summary>丢弃旧轨迹，下一次移动重新识别。</summary>
