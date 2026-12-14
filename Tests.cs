@@ -37,11 +37,20 @@ internal static class Tests
         return detector;
     }
 
-    /// <summary>在 400 毫秒内走完五段大幅行程，触发后继续移动至目标点。</summary>
+    /// <summary>在 400 毫秒内走完五段大幅行程，在目标点触发。</summary>
     private static void Shake(PointerWindow window, Point tip)
     {
         for (int i = 0; i < 6; i++)
-            window.Track(new Point(tip.X + 40 + (1 - i % 2) * 360, tip.Y), i * 80);
+            window.Track(new Point(tip.X + (1 - i % 2) * 360, tip.Y), i * 80);
+    }
+
+    /// <summary>以固定采样间隔往返，改变每帧距离来模拟连续变速，最后一帧回到起点。</summary>
+    private static int Swing(PointerWindow window, Point tip, int start, int step, int frames)
+    {
+        int size = 0;
+        for (int i = 1; i <= frames; i++)
+            size = Frame(window, new Point(tip.X + (i % 2) * step, tip.Y), start + i * 20);
+        return size;
     }
 
     /// <summary>读取动画实际显示的宽度，确认缩放时尖端一直固定在同一个点击点。</summary>
@@ -93,7 +102,7 @@ internal static class Tests
             Point sample = new Point(tip.X + 22, tip.Y + 60);
             Check(ScreenColor(sample).ToArgb() == background.ToArgb(), "test surface " + background.Name);
             Shake(window, tip);
-            int size = Frame(window, tip, 640);
+            int size = Swing(window, tip, 400, 150, 12);
             int inset = (int)Math.Round(size * 8.0 / 120);
             using (var arrow = PointerWindow.DrawArrow(size))
             {
@@ -136,6 +145,11 @@ internal static class Tests
         Check(!Replay(120, 96, 0, 320, 0, 320, 0, 320).Visible, "slow wide swings");
         Check(!Replay(70, 192, 0, 250, 0, 250, 0, 250).Visible, "DPI threshold");
         Check(Replay(110, 96, 0, 160, 0, 160, 0, 160).Visible, "exact gesture threshold");
+        // 不同缩放下，相同的逻辑速度应产生同一目标尺寸，折返不应抵消路程。
+        var horizontal = Replay(80, 96, 0, 200, 0, 200, 0, 200);
+        var scaled = Replay(80, 192, 0, 400, 0, 400, 0, 400);
+        Check(horizontal.TargetScale > 0.6 && horizontal.TargetScale < 0.7 &&
+            Math.Abs(horizontal.TargetScale - scaled.TargetScale) < 0.001, "DPI independent reversal speed");
         var shake = Replay(75, 168, 0, 310, 300, -10, 320, 0, 310);
         Check(shake.Visible, "horizontal shake with noise");
         shake.Move(new Point(195, 0), 600, 168);
@@ -160,28 +174,34 @@ internal static class Tests
                 GetDpiForMonitor(MonitorFromPoint(tip, 2), 0, out dpi, out y);
                 IntPtr active = GetForegroundWindow();
                 Shake(window, tip);
-                int start = Frame(window, new Point(tip.X + 40, tip.Y), 400);
-                int early = Frame(window, new Point(tip.X + 30, tip.Y), 460);
-                int middle = Frame(window, new Point(tip.X + 20, tip.Y), 520);
-                int late = Frame(window, new Point(tip.X + 10, tip.Y), 580);
-                int full = Frame(window, tip, 640);
+                int start = Frame(window, tip, 400);
+                int early = Swing(window, tip, 400, 150, 2);
+                int middle = Swing(window, tip, 440, 150, 4);
+                int late = Swing(window, tip, 520, 150, 4);
+                int full = Swing(window, tip, 600, 150, 4);
                 Check(start == 28 * dpi / 96 && full == 120 * dpi / 96 &&
-                    start < early && early < middle && middle < late && late < full &&
-                    early - start < middle - early && full - late < late - middle,
+                    start < early && early < middle && middle < late && late < full,
                     "smooth growth at " + dpi + " DPI");
-                Check(Frame(window, tip, 700) == full && Frame(window, tip, 730) < full,
-                    "visibly smaller by 90 ms after stopping");
+                // 全程每 20 毫秒移动，旧版在这一段会一直保持最大尺寸。
+                int medium = Swing(window, tip, 680, 70, 10);
+                int slow = Swing(window, tip, 880, 32, 10);
+                Console.WriteLine("Fast / medium / slow (px): {0} / {1} / {2}", full, medium, slow);
+                Check(full > medium && medium > slow && slow > start,
+                    "slowing down shrinks the arrow while still moving");
+                int faster = Swing(window, tip, 1080, 150, 2);
+                Check(slow < faster && faster < full && Swing(window, tip, 1120, 150, 14) == full,
+                    "speeding up smoothly without another trigger");
+                int stopped = full;
+                for (int i = 1; i <= 6; i++)
+                    stopped = Frame(window, tip, 1400 + i * 15);
+                Check(stopped < full, "visibly smaller by 90 ms after stopping");
                 Check(WindowFromPoint(new Point(tip.X + 10, tip.Y + 35)) != window.Handle &&
                     GetForegroundWindow() == active, "click-through and no activation");
-                int halfway = Frame(window, tip, 840);
-                Point next = new Point(tip.X + 30, tip.Y);
-                int resumed = Frame(window, next, 856);
-                Check(halfway == middle && resumed > halfway && resumed < late &&
-                    Frame(window, tip, 980) == full, "smooth reversal while shrinking");
+                Swing(window, tip, 1490, 150, 16);
                 Point corner = new Point(bounds.Right - 1, bounds.Bottom - 1);
-                Check(Frame(window, new Point(corner.X, tip.Y), 1000) == full &&
-                    Frame(window, new Point(tip.X, corner.Y), 1020) == full &&
-                    Frame(window, corner, 1040) == full && !window.CursorHidden,
+                Check(Frame(window, new Point(corner.X, tip.Y), 1830) == full &&
+                    Frame(window, new Point(tip.X, corner.Y), 1850) == full &&
+                    Frame(window, corner, 1870) == full && !window.CursorHidden,
                     "fixed direction and visible system cursor at edges");
                 // 保持放大状态跨屏移动，不重新触发手势。
                 Point end = tip;
@@ -191,15 +211,23 @@ internal static class Tests
                     end = new Point(other.Bounds.Left + 320, other.Bounds.Top + 320);
                     GetDpiForMonitor(MonitorFromPoint(end, 2), 0, out dpi, out y);
                 }
-                full = Frame(window, end, 1100);
+                full = Frame(window, end, 1890);
                 Check(full == 120 * dpi / 96, "cross-monitor tracking");
-                late = Frame(window, end, 1230);
-                middle = Frame(window, end, 1300);
-                early = Frame(window, end, 1370);
+                late = Frame(window, end, 1950);
+                middle = Frame(window, end, 2010);
+                early = Frame(window, end, 2070);
                 Check(full > late && late > middle && middle > early && early > 28 * dpi / 96,
                     "gradual shrink with stable hotspot");
-                window.Track(end, 1440);
+                window.Track(end, 2250);
                 Check(!IsWindowVisible(window.Handle), "hide when stationary");
+
+                // 以每帧 6 个物理像素持续慢移，确认无需停下即可退出放大状态。
+                Shake(window, tip);
+                Swing(window, tip, 400, 150, 14);
+                for (int i = 1; i <= 24; i++)
+                    window.Track(new Point(tip.X + 6 * i, tip.Y), 680 + i * 20);
+                Check(!IsWindowVisible(window.Handle) && !window.CursorHidden,
+                    "normal cursor restored during continuous slow motion");
             }
         }
     }

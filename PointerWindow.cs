@@ -16,10 +16,10 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     private readonly Timer timer = new Timer { Interval = 15 }; // 鼠标静止时停止采样。
     private readonly ShakeDetector detector = new ShakeDetector(); // 当前手势状态。
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew(); // 单调计时。
-    private const int GrowMs = 240, ShrinkMs = 280; // 从正常大小到最大及反向过渡的时长。
+    private const double FollowMs = 65; // 尺寸跟随速度变化的平滑时间常数（毫秒）。
     private const int Small = 28, Large = 120; // 96 DPI 下的画布边长，包含描边和阴影。
     private long lastFrame; // 上次绘制的单调时钟时间。
-    private double progress; // 线性动画进度，反向播放时从当前位置继续。
+    private double progress; // 当前缩放进度，0 为原始尺寸，1 为最大尺寸。
     private int imageSize; // 已上传的画布边长（物理像素），零表示窗口已隐藏。
     private readonly bool canHideCursor; // 系统是否支持临时隐藏原指针。
     internal bool CursorHidden { get; private set; } // 只恢复本工具主动隐藏的指针。
@@ -86,19 +86,20 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
             return;
         }
 
-        // 一帧可能跨过停稳时刻，分别计算放大和缩小时间，避免帧率波动改变动画速度。
+        // 每帧追随当前速度对应的尺寸，减速时立即朝更小的尺寸过渡。
         if (imageSize == 0) lastFrame = now;
         long elapsed = now - lastFrame;
-        long shrink = Math.Min(elapsed, Math.Max(0, now - detector.IdleAt));
         lastFrame = now;
-        progress = Math.Min(1, progress + (elapsed - shrink) / (double)GrowMs) - shrink / (double)ShrinkMs;
-        if (progress <= 0 && detector.IsIdle(now))
+        double target = detector.TargetScale;
+        progress += (target - progress) * (1 - Math.Exp(-elapsed / FollowMs));
+        // 恢复到正常速度即可结束本次手势，即使鼠标仍在缓慢移动。
+        if (target == 0 && progress < 0.03)
         {
             Hide();
             return;
         }
 
-        // 平滑起步、缓停；收起途中继续移动时不跳回初始尺寸。
+        // 平滑起步、缓停，避免换向时尺寸突变。
         double eased = progress * progress * (3 - 2 * progress);
         int size = (int)Math.Round((Small + (Large - Small) * eased) * dpi / 96);
         ShowAt(position, (int)dpi, size);
