@@ -5,10 +5,11 @@ using System.Drawing;
 /// <summary>按最近一段时间的移动轨迹识别甩动，坐标使用屏幕物理像素。</summary>
 internal sealed class ShakeDetector
 {
-    // 需要在此时间内连续走完三个方向交替的行程。
+    // 需要在此时间内连续走完五段方向交替的大幅行程。
     private const int WindowMs = 550;
-    // 允许甩动后小幅移动，停稳后自动收起。
-    private const int IdleMs = 350;
+    private const int StrokeDip = 160; // 每段的最小距离，按显示器 DPI 换算为物理像素。
+    private const int RequiredTurns = 4; // 小于四次折返不触发。
+    private const int IdleMs = 60; // 给采样、绘制和屏幕刷新留出时间，在 100 毫秒内开始缩小。
 
     // 一个采样点及其单调时钟时间，避免系统改时影响判断。
     private struct Sample
@@ -39,8 +40,8 @@ internal sealed class ShakeDetector
             history.Dequeue();
         history.Enqueue(new Sample { Position = position, Time = now });
 
-        // 任一轴上连续两次折返即可。单向快速划过和只折返一次都不触发。
-        int distance = 80 * dpi / 96;
+        // 仅统计同一轴上的连续大幅折返。
+        int distance = StrokeDip * dpi / 96;
         Visible = HasShake(true, distance) || HasShake(false, distance);
         if (Visible)
             history.Clear();
@@ -68,7 +69,7 @@ internal sealed class ShakeDetector
                 peak = value;
             else if ((peak - value) * direction >= distance)
             {
-                if (++turns == 2)
+                if (++turns == RequiredTurns)
                     return true;
                 direction = -direction;
                 peak = value;

@@ -32,7 +32,7 @@ internal static class Program
             using (var window = new PointerWindow())
             using (var menu = new ContextMenuStrip())
             using (var tray = new NotifyIcon())
-            using (var image = PointerWindow.DrawArrow(32, false, false))
+            using (var image = PointerWindow.DrawArrow(32))
             {
                 var startup = new ToolStripMenuItem("登录时自动启动") { CheckOnClick = true };
                 using (var key = Registry.CurrentUser.OpenSubKey(RunKey))

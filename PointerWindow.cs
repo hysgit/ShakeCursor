@@ -23,7 +23,6 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     private int imageSize; // 已上传的画布边长（物理像素），零表示窗口已隐藏。
     private readonly bool canHideCursor; // 系统是否支持临时隐藏原指针。
     internal bool CursorHidden { get; private set; } // 只恢复本工具主动隐藏的指针。
-    private bool flipX, flipY; // 靠近右边或底边时向屏幕内部绘制。
 
     /// <summary>注册后台鼠标移动通知，保持其他应用原有的输入行为。</summary>
     internal PointerWindow()
@@ -105,22 +104,16 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
         ShowAt(position, (int)dpi, size);
     }
 
-    /// <summary>保持箭头尖端对准实际点击点，跨屏时重新计算大小和朝向。</summary>
+    /// <summary>箭头始终朝左上，尖端对准实际点击点。</summary>
     private void ShowAt(Point tip, int dpi, int size)
     {
         Rectangle bounds = Screen.FromPoint(tip).Bounds;
-        int full = Large * dpi / 96; // 用最终大小决定朝向，避免原地缩放时突然翻转。
         int inset = (int)Math.Round(size * 8.0 / Large); // 白色尖端距画布边缘的距离。
-        bool left = tip.X + full * 2 / 3 >= bounds.Right;
-        bool up = tip.Y + full >= bounds.Bottom;
-        Point origin = new Point(tip.X - (left ? size - 1 - inset : inset),
-            tip.Y - (up ? size - 1 - inset : inset));
-        if (imageSize != size || flipX != left || flipY != up)
+        Point origin = new Point(tip.X - inset, tip.Y - inset);
+        if (imageSize != size)
         {
-            using (Bitmap arrow = DrawArrow(size, left, up))
+            using (Bitmap arrow = DrawArrow(size))
                 Upload(arrow, origin);
-            flipX = left;
-            flipY = up;
         }
 
         // 保持置顶且不激活，鼠标点击仍由下方应用接收。
@@ -131,9 +124,11 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
         }
         imageSize = size;
 
-        // 显示成功不代表没有遮挡。失去置顶或指向其他置顶窗口时，保留系统指针。
+        // 在屏幕边缘箭头可能被裁掉，保留原指针以标出真实点击点。
+        int margin = 12 * dpi / 96;
+        bool nearEdge = tip.X + margin >= bounds.Right || tip.Y + margin >= bounds.Bottom;
         IntPtr target = GetAncestor(WindowFromPoint(tip), 2); // GA_ROOT，取命中控件的顶层窗口。
-        bool hideOriginal = canHideCursor && IsWindowVisible(Handle) &&
+        bool hideOriginal = !nearEdge && canHideCursor && IsWindowVisible(Handle) &&
             (GetWindowLong(Handle, ExStyleIndex) & Topmost) != 0 && target != IntPtr.Zero &&
             (GetWindowLong(target, ExStyleIndex) & Topmost) == 0;
         if (hideOriginal != CursorHidden && MagShowSystemCursor(!hideOriginal))
@@ -141,7 +136,7 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     }
 
     /// <summary>青蓝至紫红渐变，白色内边与深色外边在明暗背景上都保持对比度。</summary>
-    internal static Bitmap DrawArrow(int size, bool left, bool up)
+    internal static Bitmap DrawArrow(int size)
     {
         var bitmap = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
         using (Graphics canvas = Graphics.FromImage(bitmap))
@@ -161,23 +156,21 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
                 new Point(11, 11), new Point(11, 89), new Point(31, 70), new Point(47, 106),
                 new Point(61, 100), new Point(45, 64), new Point(73, 64)
             };
-            // 阴影在描边外逐层变淡，反向显示时仍然向下投影。
-            canvas.TranslateTransform(0, up ? -2 : 2);
+            // 阴影向下偏移并在描边外逐层变淡。
+            canvas.TranslateTransform(0, 2);
             for (int radius = 6; radius >= 1; radius--)
                 using (var shadow = new Pen(Color.FromArgb(5 * (7 - radius), 0, 0, 0), edge.Width + radius * 2)
                     { LineJoin = LineJoin.Round })
                     canvas.DrawPolygon(shadow, outline);
-            canvas.TranslateTransform(0, up ? 2 : -2);
+            canvas.TranslateTransform(0, -2);
             canvas.DrawPolygon(rim, outline);
             canvas.DrawPolygon(edge, outline);
             canvas.FillPolygon(fill, outline);
         }
-        if (left) bitmap.RotateFlip(RotateFlipType.RotateNoneFlipX);
-        if (up) bitmap.RotateFlip(RotateFlipType.RotateNoneFlipY);
         return bitmap;
     }
 
-    /// <summary>使用每像素透明度，位图只在尺寸或方向改变时上传。</summary>
+    /// <summary>使用每像素透明度，位图只在尺寸改变时上传。</summary>
     private void Upload(Bitmap image, Point destination)
     {
         IntPtr dc = CreateCompatibleDC(IntPtr.Zero); // 内存绘图上下文。
