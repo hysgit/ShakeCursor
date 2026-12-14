@@ -13,6 +13,11 @@ internal static class Tests
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr handle);
+    [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr handle, int index);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr handle);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr handle, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("dwmapi.dll")] private static extern int DwmFlush();
     [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Point point, int flags);
 
@@ -45,17 +50,77 @@ internal static class Tests
         return size;
     }
 
+    /// <summary>使用不抢焦点的普通应用窗口，验证箭头确实出现在窗口前方。</summary>
+    private sealed class TestSurface : Form
+    {
+        protected override bool ShowWithoutActivation { get { return true; } }
+    }
+
+    /// <summary>等桌面合成完成后，只读取测试区域的一个像素，不保存屏幕图像。</summary>
+    private static Color ScreenColor(Point point)
+    {
+        DwmFlush();
+        IntPtr dc = GetDC(IntPtr.Zero);
+        try
+        {
+            return ColorTranslator.FromWin32((int)GetPixel(dc, point.X, point.Y));
+        }
+        finally
+        {
+            ReleaseDC(IntPtr.Zero, dc);
+        }
+    }
+
+    /// <summary>黑白两种背景分别验证实际绘制结果，防止窗口虽可见却排在应用后面。</summary>
+    private static void CheckOverlay(PointerWindow window, Point tip, Color background)
+    {
+        using (var surface = new TestSurface { ShowInTaskbar = false, FormBorderStyle = FormBorderStyle.None,
+            StartPosition = FormStartPosition.Manual, BackColor = background, AutoScaleMode = AutoScaleMode.None })
+        {
+            surface.Bounds = new Rectangle(tip.X - 20, tip.Y - 20, 260, 260);
+            // 短暂置顶后降回普通窗口，避免后台启动的测试窗口被当前应用挡住。
+            surface.TopMost = true;
+            surface.Show();
+            surface.TopMost = false;
+            surface.Refresh();
+            Point sample = new Point(tip.X + 22, tip.Y + 60);
+            Check(ScreenColor(sample).ToArgb() == background.ToArgb(), "test surface " + background.Name);
+            for (int i = 0; i < 4; i++)
+                window.Track(new Point(tip.X + (1 - i % 2) * 300, tip.Y), i * 80);
+            int size = Frame(window, tip, 480);
+            int inset = (int)Math.Round(size * 8.0 / 120);
+            using (var arrow = PointerWindow.DrawArrow(size, false, false))
+            {
+                Color expected = arrow.GetPixel(inset + 22, inset + 60);
+                Color actual = ScreenColor(sample);
+                Check(Math.Abs(expected.R - actual.R) + Math.Abs(expected.G - actual.G) +
+                    Math.Abs(expected.B - actual.B) < 18 && (GetWindowLong(window.Handle, -20) & 8) != 0,
+                    "composited arrow above " + background.Name + " window");
+            }
+            // 在同一次动画中切换下方应用的置顶状态，验证原指针可随时恢复。
+            surface.TopMost = true;
+            window.Track(tip, 510);
+            Check(!window.CursorHidden, "keep system cursor over another topmost window");
+            surface.TopMost = false;
+            window.Track(tip, 540);
+            window.Track(tip, 900);
+            Check(ScreenColor(sample).ToArgb() == background.ToArgb(), "background restored");
+        }
+    }
+
     /// <summary>覆盖不同方向、速度、缩放、停稳和混合 DPI 屏幕。</summary>
     [STAThread]
     private static void Main()
     {
         Program.SetProcessDpiAwarenessContext(new IntPtr(-4));
-        // 校验箭头填充、白边、阴影和透明背景在最终渲染图中都存在。
+        // 校验渐变、明暗双描边、阴影和透明背景。
         using (var arrow = PointerWindow.DrawArrow(120, false, false))
         {
-            Check(arrow.GetPixel(18, 42).R < 30 && arrow.GetPixel(9, 42).R > 245 &&
+            Color head = arrow.GetPixel(18, 30), tail = arrow.GetPixel(49, 97);
+            Check(head.G > 170 && head.B > 200 && head.R < 40 && tail.R > 180 && tail.B > 140 &&
+                arrow.GetPixel(9, 42).R > 245 && arrow.GetPixel(7, 42).R < 80 &&
                 arrow.GetPixel(4, 42).A > 0 && arrow.GetPixel(4, 42).A < 128 &&
-                arrow.GetPixel(100, 20).A == 0, "dark arrow, white edge and soft shadow");
+                arrow.GetPixel(100, 20).A == 0, "gradient, dual outline and soft shadow");
         }
         Check(!Replay(60, 96, 0, 100, 320, 550, 820, 1000).Visible, "one-way");
         Check(!Replay(60, 96, 0, 250, 0).Visible, "single return");
@@ -75,10 +140,13 @@ internal static class Tests
 
         using (var window = new PointerWindow())
         {
+            Check((GetWindowLong(window.Handle, -20) & 8) != 0, "topmost before first frame");
             foreach (Screen screen in Screen.AllScreens)
             {
                 Rectangle bounds = screen.Bounds;
                 Point tip = new Point(bounds.Left + 250, bounds.Top + 250);
+                CheckOverlay(window, tip, Color.Black);
+                CheckOverlay(window, tip, Color.White);
                 uint dpi, y;
                 GetDpiForMonitor(MonitorFromPoint(tip, 2), 0, out dpi, out y);
                 IntPtr active = GetForegroundWindow();

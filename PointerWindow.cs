@@ -11,6 +11,7 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
 {
     // 分层透明工具窗口，不接收激活，不出现在任务栏。
     private const int Layered = 0x80000, Transparent = 0x20, ToolWindow = 0x80, NoActivate = 0x08000000;
+    private const int Topmost = 0x8, ExStyleIndex = -20; // WS_EX_TOPMOST 和 GWL_EXSTYLE。
     private const int MouseInput = 0x00FF; // WM_INPUT，仅用来唤醒采样定时器。
     private readonly Timer timer = new Timer { Interval = 15 }; // 鼠标静止时停止采样。
     private readonly ShakeDetector detector = new ShakeDetector(); // 当前手势状态。
@@ -21,7 +22,7 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     private double progress; // 线性动画进度，反向播放时从当前位置继续。
     private int imageSize; // 已上传的画布边长（物理像素），零表示窗口已隐藏。
     private readonly bool canHideCursor; // 系统是否支持临时隐藏原指针。
-    private bool cursorHidden; // 只恢复本工具主动隐藏的指针。
+    internal bool CursorHidden { get; private set; } // 只恢复本工具主动隐藏的指针。
     private bool flipX, flipY; // 靠近右边或底边时向屏幕内部绘制。
 
     /// <summary>注册后台鼠标移动通知，保持其他应用原有的输入行为。</summary>
@@ -29,7 +30,8 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     {
         CreateHandle(new CreateParams {
             Style = unchecked((int)0x80000000), // WS_POPUP
-            ExStyle = Layered | Transparent | ToolWindow | NoActivate
+            // 后台进程首次显示时调用 SetWindowPos 成功也可能没有置顶，必须在创建时指定。
+            ExStyle = Topmost | Layered | Transparent | ToolWindow | NoActivate
         });
         var mouse = new RawDevice { Page = 1, Usage = 2, Flags = 0x100, Target = Handle };
         if (!RegisterRawInputDevices(ref mouse, 1, Marshal.SizeOf(mouse)))
@@ -121,25 +123,37 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
             flipY = up;
         }
 
-        // 先显示替代箭头，再临时隐藏系统指针，系统主题始终保持原样。
+        // 保持置顶且不激活，鼠标点击仍由下方应用接收。
         if (!SetWindowPos(Handle, new IntPtr(-1), origin.X, origin.Y, 0, 0, 0x51))
         {
             Hide();
             return;
         }
-        if (imageSize == 0 && canHideCursor)
-            cursorHidden = MagShowSystemCursor(false);
         imageSize = size;
+
+        // 显示成功不代表没有遮挡。失去置顶或指向其他置顶窗口时，保留系统指针。
+        IntPtr target = GetAncestor(WindowFromPoint(tip), 2); // GA_ROOT，取命中控件的顶层窗口。
+        bool hideOriginal = canHideCursor && IsWindowVisible(Handle) &&
+            (GetWindowLong(Handle, ExStyleIndex) & Topmost) != 0 && target != IntPtr.Zero &&
+            (GetWindowLong(target, ExStyleIndex) & Topmost) == 0;
+        if (hideOriginal != CursorHidden && MagShowSystemCursor(!hideOriginal))
+            CursorHidden = hideOriginal;
     }
 
-    /// <summary>用矢量轮廓绘制黑色箭头、柔白描边和向下的渐淡阴影。</summary>
+    /// <summary>青蓝至紫红渐变，白色内边与深色外边在明暗背景上都保持对比度。</summary>
     internal static Bitmap DrawArrow(int size, bool left, bool up)
     {
         var bitmap = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
         using (Graphics canvas = Graphics.FromImage(bitmap))
-        using (var edge = new Pen(Color.White, 7.5f) { LineJoin = LineJoin.Round })
-        using (var fill = new SolidBrush(Color.FromArgb(16, 16, 18)))
+        using (var rim = new Pen(Color.FromArgb(29, 25, 65), 10) { LineJoin = LineJoin.Round })
+        using (var edge = new Pen(Color.White, 6.5f) { LineJoin = LineJoin.Round })
+        using (var fill = new LinearGradientBrush(new Point(11, 11), new Point(52, 105), Color.Cyan, Color.Magenta))
         {
+            fill.InterpolationColors = new ColorBlend {
+                Colors = new[] { Color.FromArgb(2, 245, 232), Color.FromArgb(0, 153, 255),
+                    Color.FromArgb(115, 65, 255), Color.FromArgb(255, 51, 173) },
+                Positions = new[] { 0f, 0.37f, 0.68f, 1f }
+            };
             canvas.SmoothingMode = SmoothingMode.AntiAlias;
             canvas.ScaleTransform(size / (float)Large, size / (float)Large);
             // 保持竖直的左边、水平的右肩和纤细的斜柄。
@@ -154,6 +168,7 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
                     { LineJoin = LineJoin.Round })
                     canvas.DrawPolygon(shadow, outline);
             canvas.TranslateTransform(0, up ? 2 : -2);
+            canvas.DrawPolygon(rim, outline);
             canvas.DrawPolygon(edge, outline);
             canvas.FillPolygon(fill, outline);
         }
@@ -189,11 +204,8 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     /// <summary>收起放大箭头，等待下一次输入。</summary>
     private void Hide()
     {
-        if (cursorHidden)
-        {
-            MagShowSystemCursor(true);
-            cursorHidden = false;
-        }
+        if (CursorHidden && MagShowSystemCursor(true))
+            CursorHidden = false;
         if (imageSize != 0)
             ShowWindow(Handle, 0);
         imageSize = 0;
@@ -230,6 +242,10 @@ internal sealed class PointerWindow : NativeWindow, IDisposable
     [DllImport("Magnification.dll")] private static extern bool MagUninitialize();
 
     // 分层窗口的显示和位图资源管理。
+    [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, int flags);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int w, int h, int flags);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll", SetLastError = true)]
