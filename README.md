@@ -14,4 +14,6 @@
 
 ## 编译与测试
 
+使用 `git clone git@gitlab.woslx.com:huangyue/shakecursor.git` 获取源码，然后进入 `shakecursor` 目录。
+
 在此目录用 PowerShell 7 执行 `./build.ps1`，脚本使用系统自带的 .NET Framework 编译器生成 `bin\ShakeCursor.exe`，并运行手势和窗口测试。测试会在每个显示器上短暂显示箭头，不移动鼠标。更新程序时先退出旧版，再用新文件覆盖安装目录中的同名文件。
